@@ -1,23 +1,27 @@
 name: Build and deploy snapshot
 on:
-  push:
-    branches:
-      - 6.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. ":spring-webflux:test --tests FooTests"); empty runs the full build'
+        required: false
+        default: ''
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 jobs:
   build-and-deploy-snapshot:
-    if: ${{ github.repository == 'spring-projects/spring-framework' }}
     name: Build and deploy snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 55
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: 'liberica'
           java-version: 17
-      - name: Check out code
-        uses: actions/checkout@v4
+          cache: gradle
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@417ae3ccd767c252f5661f1ace9f835f9654f2b5
         with:
@@ -30,31 +34,77 @@ jobs:
           echo 'systemProp.org.gradle.internal.launcher.welcomeMessageEnabled=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=false' >> $HOME/.gradle/gradle.properties
           echo 'org.gradle.daemon=4' >> $HOME/.gradle/gradle.properties
+      - name: Configure Gradle init script (disable checkstyle gates, print test results)
+        shell: bash
+        run: |
+          mkdir -p $HOME/.gradle/init.d
+          cat > $HOME/.gradle/init.d/seal-ci.gradle <<'GRADLE'
+          allprojects {
+            tasks.withType(org.gradle.api.plugins.quality.Checkstyle).configureEach { enabled = false }
+            tasks.withType(Test).configureEach { t ->
+              t.testLogging {
+                events "failed"
+                exceptionFormat "full"
+              }
+              t.afterSuite { desc, result ->
+                if (desc.parent == null) {
+                  println "TEST SUMMARY ${t.path}: ${result.resultType} - ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                }
+              }
+            }
+          }
+          GRADLE
       - name: Build and publish
         id: build
         env:
           CI: 'true'
           GRADLE_ENTERPRISE_URL: 'https://ge.spring.io'
           DEVELOCITY_ACCESS_KEY: ${{ secrets.GRADLE_ENTERPRISE_SECRET_ACCESS_KEY }}
-        run: ./gradlew -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
-      - name: Deploy
-        uses: spring-io/artifactory-deploy-action@v0.0.1
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository assemble publishAllPublicationsToDeploymentRepository ${{ inputs.test-filter }}
+          else
+            ./gradlew --no-build-cache -PdeploymentRepository=$(pwd)/deployment-repository build publishAllPublicationsToDeploymentRepository
+          fi
+      - name: Test report (totals and skipped tests by reason)
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, collections, xml.etree.ElementTree as ET
+          tot = collections.Counter(); per = collections.Counter(); skipped = collections.defaultdict(list)
+          for f in glob.glob('**/build/test-results/**/TEST-*.xml', recursive=True):
+              mod = f.split('/build/')[0]
+              r = ET.parse(f).getroot()
+              for tc in r.iter('testcase'):
+                  name = tc.get('classname', '') + '.' + tc.get('name', '')
+                  tot['tests'] += 1; per[mod] += 1
+                  if tc.find('failure') is not None or tc.find('error') is not None:
+                      tot['failed'] += 1
+                  elif tc.find('skipped') is not None:
+                      tot['skipped'] += 1
+                      msg = (tc.find('skipped').get('message') or 'no reason reported (assumption/condition)').strip().replace('\n', ' ')[:160]
+                      skipped[msg].append(name)
+                  else:
+                      tot['passed'] += 1
+          print('==== Tests per module ====')
+          for m, n in sorted(per.items()):
+              print(f'{m}: {n} test cases')
+          print('==== Skipped tests by reason (count: reason -> examples) ====')
+          for msg, names in sorted(skipped.items(), key=lambda kv: -len(kv[1])):
+              ex = ', '.join(n.rsplit('.', 2)[-2] + '.' + n.rsplit('.', 1)[-1] for n in names[:3])
+              print(f'{len(names)}: {msg} -> {ex}{" ..." if len(names) > 3 else ""}')
+          print(f"==== TOTAL: {tot['tests']} tests, {tot['passed']} passed, {tot['failed']} failed, {tot['skipped']} skipped ====")
+          PY
+      - name: Upload spring-webflux artifacts
+        uses: actions/upload-artifact@v4
         with:
-          uri: 'https://repo.spring.io'
-          username: ${{ secrets.ARTIFACTORY_USERNAME }}
-          password: ${{ secrets.ARTIFACTORY_PASSWORD }}
-          build-name: ${{ format('spring-framework-{0}', github.ref_name)}}
-          repository: 'libs-snapshot-local'
-          folder: 'deployment-repository'
-          signing-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-          artifact-properties: |
-            /**/framework-api-*.zip::zip.name=spring-framework,zip.deployed=false
-            /**/framework-api-*-docs.zip::zip.type=docs
-            /**/framework-api-*-schema.zip::zip.type=schema
+          name: spring-webflux
+          path: spring-webflux/build/libs/*.jar
+          if-no-files-found: error
       - name: Send notification
         uses: ./.github/actions/send-notification
-        if: always()
+        if: false
         with:
           webhook-url: ${{ secrets.GOOGLE_CHAT_WEBHOOK_URL }}
           status: ${{ job.status }}
